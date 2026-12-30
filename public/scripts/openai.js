@@ -6068,6 +6068,7 @@ export function isImageInliningSupported() {
         'claude-sonnet-4',
         'claude-sonnet-5',
         'claude-haiku-4',
+        'claude-haiku-5',
         'claude-fable-5',
         'claude-mythos-5',
         // Cohere
@@ -6627,6 +6628,7 @@ function updateClaudeCacheReadout(usage) {
 async function updateClaudeOAuthStatus() {
     const statusText = $('#claude_oauth_status_text');
     const statusIndicator = $('#claude_oauth_status_indicator');
+    const importBtn = $('#claude_oauth_import');
     const refreshBtn = $('#claude_oauth_refresh');
     const deleteBtn = $('#claude_oauth_delete');
 
@@ -6636,19 +6638,21 @@ async function updateClaudeOAuthStatus() {
         });
         const state = await response.json();
 
+        importBtn.toggle(Boolean(state.canImportServer));
         if (state.hasTokens) {
             if (state.isExpired) {
                 statusText.text('Token expired').css('color', '#f0ad4e');
                 statusIndicator.css('color', '#f0ad4e').attr('title', 'Token expired');
             } else {
                 const expiresDate = state.expiresAt ? new Date(state.expiresAt).toLocaleString() : 'unknown';
-                statusText.text(`Expires ${expiresDate}`).css('color', '#5cb85c');
+                const renewal = state.canRefresh ? '' : ' (no automatic refresh)';
+                statusText.text(`Expires ${expiresDate}${renewal}`).css('color', '#5cb85c');
                 statusIndicator.css('color', '#5cb85c').attr('title', 'OAuth configured');
             }
-            refreshBtn.show();
+            refreshBtn.toggle(Boolean(state.canRefresh));
             deleteBtn.show();
         } else {
-            statusText.text('Not configured').css('color', 'gray');
+            statusText.text(state.canImportServer ? 'Not configured' : 'Only administrators can import from the server.').css('color', 'gray');
             statusIndicator.css('color', 'gray').attr('title', 'Not configured');
             refreshBtn.hide();
             deleteBtn.hide();

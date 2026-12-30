@@ -1,5 +1,4 @@
 /* eslint-disable dot-notation */
-import crypto from 'node:crypto';
 import process from 'node:process';
 import util from 'node:util';
 import express from 'express';
@@ -57,7 +56,8 @@ import { getCodexOAuthManager } from '../codex-oauth.js';
 import { sendCodexRequest, sendCodexStatus } from './codex.js';
 import { addClaudeImageTool, sendClaudeImageResponse } from './claude-image-generation.js';
 import { serializeClaudeRequest } from './claude-request-size.js';
-import { getOAuthManager, getOAuthBetaHeader } from '../claude-oauth.js';
+import { getOAuthManager } from '../claude-oauth.js';
+import { addClaudeSubscriptionIdentity, applyClaudeModelOptions, claudeSubscriptionHeaders, resolveClaudeModel } from './claude-protocol.js';
 import {
     getTokenizerModel,
     getSentencepiceTokenizer,
@@ -71,8 +71,6 @@ import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../google.js';
 
 const API_OPENAI = 'https://api.openai.com/v1';
 const API_CLAUDE = 'https://api.anthropic.com/v1';
-const CLAUDE_CODE_VERSION = '2.1.281';
-const CLAUDE_CODE_SDK_VERSION = '0.112.1';
 const API_MISTRAL = 'https://api.mistral.ai/v1';
 const API_COHERE_V1 = 'https://api.cohere.ai/v1';
 const API_COHERE_V2 = 'https://api.cohere.ai/v2';
@@ -96,14 +94,11 @@ const API_ZAI_CODING = 'https://api.z.ai/api/coding/paas/v4';
 const API_SILICONFLOW = 'https://api.siliconflow.com/v1';
 const API_OPENROUTER = 'https://openrouter.ai/api/v1';
 
-/**
- * Module-scoped Claude caching configuration values.
- */
-// Config-file defaults for Claude prompt caching. Used as fallback when the
-// request doesn't carry per-request values (the UI now sends them per request).
-const extendedTTLConfig = getConfigValue('claude.extendedTTL', false, 'boolean');
-const enableSystemPromptCacheConfig = getConfigValue('claude.enableSystemPromptCache', false, 'boolean');
-const cachingAtDepthConfig = (() => {
+// Shared Claude cache settings for routed providers. Direct requests can
+// override them per chat without changing another provider's settings.
+const cacheTTL = getConfigValue('claude.extendedTTL', false, 'boolean') ? '1h' : '5m';
+const enableSystemPromptCache = getConfigValue('claude.enableSystemPromptCache', false, 'boolean');
+const cachingAtDepth = (() => {
     const value = getConfigValue('claude.cachingAtDepth', -1, 'number');
     return Number.isInteger(value) && value >= 0 ? value : -1;
 })();
@@ -208,32 +203,6 @@ function setJsonObjectFormat(bodyParams, messages, jsonSchema) {
 }
 
 /**
- * Compute billing header from first user message text.
- * @param {Array} messages Anthropic-format messages array
- * @returns {string} Billing header string
- */
-function computeBillingHeader(messages) {
-    const salt = '59cf53e54c78';
-    const version = CLAUDE_CODE_VERSION;
-    let text = '';
-    for (const msg of messages) {
-        if (msg.role === 'user') {
-            text = typeof msg.content === 'string'
-                ? msg.content
-                : (Array.isArray(msg.content) ? (msg.content.find(b => b.type === 'text')?.text || '') : '');
-            break;
-        }
-    }
-    const c4  = text.length > 4  ? text[4]  : '0';
-    const c7  = text.length > 7  ? text[7]  : '0';
-    const c20 = text.length > 20 ? text[20] : '0';
-    const hash = crypto.createHash('sha256')
-        .update(salt + c4 + c7 + c20 + version)
-        .digest('hex');
-    return `x-anthropic-billing-header: cc_version=${version}.${hash.slice(0, 3)}; cc_entrypoint=cli; cch=00000;`;
-}
-
-/**
  * Sends a request to Claude API.
  * @param {express.Request} request Express request
  * @param {express.Response} response Express response
@@ -242,16 +211,9 @@ async function sendClaudeRequest(request, response) {
     const apiUrl = new URL(request.body.reverse_proxy || API_CLAUDE).toString();
     const divider = '-'.repeat(process.stdout.columns);
 
-    // Per-request prompt-caching settings (from the UI), falling back to config.yaml.
-    const enableSystemPromptCache = request.body.claude_cache_system ?? enableSystemPromptCacheConfig;
-    const cacheTTL = (request.body.claude_cache_extended_ttl ?? extendedTTLConfig) ? '1h' : '5m';
-    const cachingAtDepth = (() => {
-        const v = request.body.claude_cache_depth;
-        if (v !== undefined && v !== null) {
-            return Number.isInteger(v) && v >= 0 ? v : -1;
-        }
-        return cachingAtDepthConfig;
-    })();
+    const cacheSystem = request.body.claude_cache_system ?? enableSystemPromptCache;
+    const depth = request.body.claude_cache_depth ?? cachingAtDepth;
+    const cacheDepth = Number.isInteger(depth) && depth >= 0 ? depth : -1;
 
     // Determine auth method: OAuth takes priority over API key (unless using reverse proxy)
     let authToken = null;
@@ -289,10 +251,8 @@ async function sendClaudeRequest(request, response) {
         response.once('close', () => controller.abort());
         response.on('error', error => controller.abort(error));
         if (response.destroyed) controller.abort();
-        const additionalHeaders = {};
-        const betaHeaders = useOAuth
-            ? []
-            : ['output-128k-2025-02-19', 'context-1m-2025-08-07'];
+        const ttl = (request.body.claude_cache_extended_ttl ?? (useOAuth || cacheTTL === '1h')) ? '1h' : '5m';
+        const betaHeaders = ['output-128k-2025-02-19', 'context-1m-2025-08-07'];
         const imageGeneration = request.body.claude_image_generation === true
             && !['quiet', 'impersonate'].includes(request.body.type) && !request.body.json_schema;
         const continueAfterImage = imageGeneration && request.body.claude_image_continue === true;
@@ -302,64 +262,37 @@ async function sendClaudeRequest(request, response) {
         }
         const useTools = imageGeneration || (Array.isArray(request.body.tools) && request.body.tools.length > 0);
         const useSystemPrompt = Boolean(request.body.use_sysprompt);
+        const model = resolveClaudeModel(request.body, useOAuth);
         const convertedPrompt = convertClaudeMessages(request.body.messages, request.body.assistant_prefill, useSystemPrompt, useTools, getPromptNames(request));
-        // Thinking + web search: every current model except the legacy claude-3.x
-        // basics. `opus-4`/`sonnet-4` prefixes already cover 4-x variants.
-        const useThinking = /^claude-(3-7|opus-4|opus-5|sonnet-4|sonnet-5|haiku-4-5|fable-5|mythos-5)/.test(request.body.model);
-        // Capabilities from Claude Code 2.1.281's compiled model registry.
-        const useAdaptiveThinking = /^claude-(opus-(4-[678]|5)|sonnet-(4-6|5)|fable-5|mythos-5)(?:$|-)/.test(request.body.model);
-        const supportsExtraHighEffort = /^claude-(opus-(4-[78]|5)|sonnet-5|fable-5|mythos-5-1)(?:$|-)/.test(request.body.model);
-        const adaptiveThinkingOnly = /^claude-(opus-5-5|fable-5|mythos-5-1)(?:$|-)/.test(request.body.model);
-        const useWebSearch = /^claude-(3-5|3-7|opus-4|opus-5|sonnet-4|sonnet-5|haiku-4-5|fable-5|mythos-5)/.test(request.body.model) && Boolean(request.body.enable_web_search);
-        // temp/top_p mutual-exclusivity models (send one or the other).
-        const isLimitedSampling = /^claude-(opus-4-1|sonnet-4-5|haiku-4-5|opus-4-5|opus-4-6)/.test(request.body.model);
-        // Claude 5 reasoning models reject temperature/top_p/top_k outright (the API
-        // 400s on them as unsupported params; the official client never sends any of
-        // the three). Applies regardless of whether thinking is enabled.
-        const noSampling = /^claude-(opus-4-7|opus-4-8|opus-5|sonnet-5|fable-5|mythos-5)/.test(request.body.model);
-        // Effort/verbosity (output_config): the effort-capable models.
-        const useVerbosity = /^claude-(opus-4-5|opus-4-6|opus-4-7|opus-4-8|opus-5|sonnet-4-6|sonnet-5|fable-5|mythos-5)/.test(request.body.model);
-        // No assistant prefill: opus-4-6 (observed), and fable-5 (thinking can't be
-        // disabled, so an assistant prefill is never valid).
-        const noPrefillModel = /^claude-(opus-4-6|fable-5)/.test(request.body.model);
-        let fixThinkingPrefill = false;
-        // Add custom stop sequences
-        const stopSequences = [];
-        if (Array.isArray(request.body.stop)) {
-            stopSequences.push(...request.body.stop);
-        }
+        const useThinking = model.adaptive || /^claude-(3-7|opus-4|sonnet-4|haiku-4-5)/.test(model.id);
+        const useWebSearch = (useThinking || /^claude-3-5/.test(model.id)) && Boolean(request.body.enable_web_search);
+        const isLimitedSampling = /^claude-(opus-4-1|sonnet-4-5|haiku-4-5|opus-4-5|opus-4-6)/.test(model.id);
 
         const requestBody = {
             /** @type {any} */ system: [],
             messages: convertedPrompt.messages,
-            model: request.body.model,
-            max_tokens: request.body.max_tokens,
-            stop_sequences: stopSequences,
+            model: model.id,
+            max_tokens: request.body.max_tokens ?? (useOAuth ? 16384 : undefined),
+            stop_sequences: Array.isArray(request.body.stop) ? request.body.stop : [],
             temperature: request.body.temperature,
             top_p: request.body.top_p,
             top_k: request.body.top_k,
-            stream: request.body.stream,
+            stream: Boolean(request.body.stream),
         };
         if (useSystemPrompt) {
-            if (enableSystemPromptCache && Array.isArray(convertedPrompt.systemPrompt) && convertedPrompt.systemPrompt.length) {
-                convertedPrompt.systemPrompt[convertedPrompt.systemPrompt.length - 1].cache_control = { type: 'ephemeral', ttl: cacheTTL };
-            }
-
             requestBody.system = convertedPrompt.systemPrompt;
         } else {
             delete requestBody.system;
         }
 
-        // Add OAuth billing header + identity block + metadata - required for OAuth authentication
-        if (useOAuth && oauthManager) {
-            const billingBlock = { type: 'text', text: computeBillingHeader(requestBody.messages) };
-            const identityBlock = { type: 'text', text: 'You are a Claude agent, built on Anthropic\'s Claude Agent SDK.' };
-            if (Array.isArray(requestBody.system)) {
-                requestBody.system = [billingBlock, identityBlock, ...requestBody.system];
-            } else {
-                requestBody.system = [billingBlock, identityBlock];
-            }
-            requestBody.metadata = { user_id: oauthManager.buildMetadataUserId() };
+        if (useOAuth) {
+            addClaudeSubscriptionIdentity(requestBody, oauthManager.buildMetadataUserId());
+            if (request.body.thinking?.type) requestBody.thinking = request.body.thinking;
+            if (request.body.context_management?.edits) requestBody.context_management = request.body.context_management;
+            if (request.body.output_config) requestBody.output_config = { ...request.body.output_config };
+        }
+        if (cacheSystem && requestBody.system?.length) {
+            requestBody.system.at(-1).cache_control ??= { type: 'ephemeral', ttl };
         }
 
         if (useTools) {
@@ -375,9 +308,10 @@ async function sendClaudeRequest(request, response) {
 
         // Native JSON output coexists with adaptive thinking. The legacy forced-tool
         // workaround is rejected by models with always-on thinking (including Opus 5.5).
-        if (request.body.json_schema && useAdaptiveThinking) {
-            requestBody.output_config = { format: { type: 'json_schema', schema: request.body.json_schema.value } };
-            betaHeaders.push('structured-outputs-2025-12-15');
+        if (request.body.json_schema && model.adaptive) {
+            requestBody.output_config ??= {};
+            requestBody.output_config.format = { type: 'json_schema', schema: request.body.json_schema.value };
+            if (!useOAuth) betaHeaders.push('structured-outputs-2025-12-15');
         } else if (request.body.json_schema) {
             const jsonTool = {
                 name: request.body.json_schema.name,
@@ -396,17 +330,17 @@ async function sendClaudeRequest(request, response) {
             requestBody.tools = [...webSearchTool, ...(requestBody.tools || [])];
         }
 
-        if (enableSystemPromptCache && requestBody.tools?.length) {
-            requestBody.tools[requestBody.tools.length - 1].cache_control = { type: 'ephemeral', ttl: cacheTTL };
+        if (cacheSystem && requestBody.tools?.length) {
+            requestBody.tools[requestBody.tools.length - 1].cache_control = { type: 'ephemeral', ttl };
         }
 
-        if (cachingAtDepth !== -1) {
-            cachingAtDepthForClaude(convertedPrompt.messages, cachingAtDepth, cacheTTL);
+        if (cacheDepth !== -1) {
+            cachingAtDepthForClaude(convertedPrompt.messages, cacheDepth, ttl);
         }
 
-        if (enableSystemPromptCache || cachingAtDepth !== -1) {
-            if (!useOAuth) betaHeaders.push('prompt-caching-2024-07-31');
-            if (cacheTTL === '1h') betaHeaders.push('extended-cache-ttl-2025-04-11');
+        if (!useOAuth && (cacheSystem || cacheDepth !== -1)) {
+            betaHeaders.push('prompt-caching-2024-07-31');
+            if (ttl === '1h') betaHeaders.push('extended-cache-ttl-2025-04-11');
         }
 
         if (isLimitedSampling) {
@@ -417,22 +351,10 @@ async function sendClaudeRequest(request, response) {
             }
         }
 
-        if (noSampling) {
-            delete requestBody.temperature;
-            delete requestBody.top_p;
-            delete requestBody.top_k;
-        }
-
-        const reasoningEffort = request.body.reasoning_effort === 'xhigh' && !supportsExtraHighEffort
-            ? 'high' : request.body.reasoning_effort;
-        const budgetTokens = calculateClaudeBudgetTokens(requestBody.max_tokens, reasoningEffort, requestBody.stream);
-
-        if (useAdaptiveThinking) {
-            requestBody.thinking = { type: 'adaptive', display: request.body.include_reasoning ? 'summarized' : 'omitted' };
-            fixThinkingPrefill = true;
-        } else if (useThinking && !request.body.json_schema && Number.isInteger(budgetTokens)) {
-            // No prefill when thinking
-            fixThinkingPrefill = true;
+        // SillyTavern maps its reasoning slider to a token budget on older models.
+        const reasoningEffort = request.body.reasoning_effort ?? (useOAuth ? 'auto' : undefined);
+        if (!model.adaptive && !requestBody.thinking && useThinking && !request.body.json_schema && reasoningEffort !== 'auto') {
+            const budgetTokens = calculateClaudeBudgetTokens(requestBody.max_tokens, reasoningEffort === 'xhigh' ? 'high' : reasoningEffort, requestBody.stream);
             const minThinkTokens = 1024;
             if (requestBody.max_tokens <= minThinkTokens) {
                 const newValue = requestBody.max_tokens + minThinkTokens;
@@ -444,52 +366,14 @@ async function sendClaudeRequest(request, response) {
                 type: 'enabled',
                 budget_tokens: budgetTokens,
             };
-
-            // NO I CAN'T SILENTLY IGNORE THE TEMPERATURE.
-            delete requestBody.temperature;
-            delete requestBody.top_p;
-            delete requestBody.top_k;
         }
 
-        if (requestBody.thinking) {
-            delete requestBody.temperature;
-            delete requestBody.top_p;
-            delete requestBody.top_k;
-            if (/^claude-(opus|sonnet|fable|mythos)-/.test(request.body.model)) {
+        applyClaudeModelOptions(requestBody, model, request.body, useOAuth);
+        if (!useOAuth) {
+            if (requestBody.thinking && /^claude-(opus|sonnet|fable|mythos)-/.test(model.id)) {
                 betaHeaders.push('interleaved-thinking-2025-05-14');
             }
-            if (['any', 'tool'].includes(requestBody.tool_choice?.type)) {
-                console.info('Claude: using automatic tool choice because thinking is enabled.');
-                requestBody.tool_choice = { type: 'auto' };
-            }
-        }
-
-        if ((fixThinkingPrefill || noPrefillModel || adaptiveThinkingOnly) && convertedPrompt.messages.length && convertedPrompt.messages[convertedPrompt.messages.length - 1].role === 'assistant') {
-            convertedPrompt.messages[convertedPrompt.messages.length - 1].role = 'user';
-        }
-
-        // Verbosity = 'effort' (same values as OpenAI)
-        const effort = ['low', 'medium', 'high', 'xhigh', 'max'].includes(request.body.verbosity)
-            ? request.body.verbosity
-            : useAdaptiveThinking ? ({ min: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' })[reasoningEffort] : undefined;
-        if (useVerbosity && effort) {
-            betaHeaders.push('effort-2025-11-24');
-            requestBody.output_config ??= {};
-            requestBody.output_config.effort = effort === 'xhigh' && !supportsExtraHighEffort ? 'high' : effort;
-        }
-
-        // Add OAuth beta headers if using OAuth. The official client sends
-        // oauth-2025-04-20 plus claude-code-20250219 (the latter on all
-        // non-haiku messages requests).
-        if (useOAuth) {
-            betaHeaders.push(getOAuthBetaHeader());
-            if (!/haiku/i.test(request.body.model)) {
-                betaHeaders.push('claude-code-20250219');
-            }
-        }
-
-        if (betaHeaders.length) {
-            additionalHeaders['anthropic-beta'] = [...new Set(betaHeaders)].join(',');
+            if (requestBody.output_config?.effort) betaHeaders.push('effort-2025-11-24');
         }
 
         // A server-owned image tool must complete before any client-owned tool.
@@ -498,42 +382,17 @@ async function sendClaudeRequest(request, response) {
             requestBody.tool_choice.disable_parallel_tool_use = true;
         }
 
-        // Build auth headers based on auth method
-        const authHeaders = useOAuth
-            ? { 'Authorization': `Bearer ${authToken}` }
-            : { 'x-api-key': authToken };
-
-        console.debug('Claude request:', requestBody);
-
         const fetchHeaders = {
             'Content-Type': 'application/json',
             'anthropic-version': '2023-06-01',
-            ...authHeaders,
-            ...additionalHeaders,
+            ...(useOAuth ? {
+                'Authorization': `Bearer ${authToken}`,
+                ...claudeSubscriptionHeaders(requestBody, model, oauthManager.getSessionId()),
+            } : {
+                'x-api-key': authToken,
+                'anthropic-beta': betaHeaders.join(','),
+            }),
         };
-        if (useOAuth) {
-            fetchHeaders['User-Agent'] = `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`;
-            fetchHeaders['x-app'] = 'cli';
-            fetchHeaders['X-Claude-Code-Session-Id'] = oauthManager.getSessionId();
-            // Accept + SDK telemetry headers, matching the official client on
-            // /v1/messages. X-Stainless-* are pure observability (Runtime reports
-            // "node" even under Bun, since Bun isn't detected upstream).
-            const stainlessOS = { linux: 'Linux', darwin: 'MacOS', win32: 'Windows', freebsd: 'FreeBSD', openbsd: 'OpenBSD' }[process.platform] || 'Unknown';
-            const stainlessArch = { x64: 'x64', arm64: 'arm64', ia32: 'x32' }[process.arch] || process.arch;
-            fetchHeaders['Accept'] = 'application/json';
-            // Claude Code enables dangerouslyAllowBrowser on its SDK client, which
-            // emits this header even in Node/Bun. This request stays server-side.
-            fetchHeaders['anthropic-dangerous-direct-browser-access'] = 'true';
-            fetchHeaders['x-client-request-id'] = uuidv4();
-            fetchHeaders['X-Stainless-Lang'] = 'js';
-            fetchHeaders['X-Stainless-Package-Version'] = CLAUDE_CODE_SDK_VERSION;
-            fetchHeaders['X-Stainless-Runtime'] = 'node';
-            fetchHeaders['X-Stainless-Runtime-Version'] = process.version;
-            fetchHeaders['X-Stainless-OS'] = stainlessOS;
-            fetchHeaders['X-Stainless-Arch'] = stainlessArch;
-            fetchHeaders['X-Stainless-Retry-Count'] = '0';
-            fetchHeaders['X-Stainless-Timeout'] = '600';
-        }
 
         const messagesUrl = new URL(apiUrl.replace(/\/$/, '') + '/messages');
         if (useOAuth) messagesUrl.searchParams.set('beta', 'true');

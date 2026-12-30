@@ -15,13 +15,15 @@ import express from 'express';
 import fetch from 'node-fetch';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { color, uuidv4 } from '../util.js';
+import { CLAUDE_CODE_ENTRYPOINT } from './backends/claude-protocol.js';
 
 // Shared across manager instances so concurrent requests cannot rotate the same token twice.
 const refreshes = new Map();
 const revisions = new Map();
 
 function scopeList(scopes) {
-    return [...new Set((Array.isArray(scopes) ? scopes : String(scopes || '').split(' ')).filter(scope => typeof scope === 'string' && scope))];
+    const values = Array.isArray(scopes) ? scopes : [scopes];
+    return [...new Set(values.filter(value => typeof value === 'string').join(' ').split(/\s+/).filter(Boolean))];
 }
 
 export const OAUTH_FILE = 'claude-oauth.json';
@@ -32,14 +34,14 @@ const OAUTH_CONFIG = {
     PROFILE_URL: 'https://api.anthropic.com/api/oauth/profile',
     CLIENT_ID: '9d1c250a-e61b-44d9-88ed-5944d1962f5e',
     SCOPES: 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload user:plugins',
+    OPTIONAL_SCOPES: ['user:privacy_consents:write', 'org:desktop_config', 'user:projects:read', 'user:projects:write'],
     REFRESH_BUFFER_MS: 5 * 60 * 1000, // Refresh 5 minutes before expiry
-    BETA_HEADER: 'oauth-2025-04-20',
 };
 
 /**
  * @typedef {object} OAuthTokens
  * @property {string} accessToken The OAuth access token
- * @property {string} refreshToken The OAuth refresh token
+ * @property {string} [refreshToken] The OAuth refresh token, if issued
  * @property {number} expiresAt Token expiry timestamp in milliseconds
  * @property {string|string[]} [scopes] OAuth scopes
  * @property {number} [refreshTokenExpiresAt] Refresh-token expiry timestamp
@@ -49,10 +51,53 @@ const OAUTH_CONFIG = {
  * @property {string} [accountUuid] Account UUID from OAuth profile
  */
 
+function validToken(value) {
+    return typeof value === 'string' && value.length > 0 && !/[^\x21-\x7e]|["\\]/.test(value);
+}
+
+// Older exports may contain an ISO timestamp or a decimal string instead of milliseconds.
+function expiryMs(value) {
+    if (typeof value === 'string') {
+        value = /^\d+$/.test(value) ? Number(value) : Date.parse(value);
+    }
+    return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function expiryFromSeconds(now, seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return 0;
+    return expiryMs(now + seconds * 1000);
+}
+
+/**
+ * Read the same fields from claude-c's nested grant and our per-user flat file.
+ * @returns {OAuthTokens|null}
+ */
+function parseTokens(oauth, state = oauth) {
+    if (!validToken(oauth?.accessToken)) return null;
+    if (oauth.refreshToken !== undefined && !validToken(oauth.refreshToken)) return null;
+    if (oauth.clientId && !validToken(oauth.clientId)) return null;
+    return {
+        accessToken: oauth.accessToken,
+        refreshToken: oauth.refreshToken,
+        expiresAt: expiryMs(oauth.expiresAt),
+        scopes: scopeList(oauth.scopes).join(' '),
+        refreshTokenExpiresAt: expiryMs(oauth.refreshTokenExpiresAt) || undefined,
+        clientId: oauth.clientId || undefined,
+        sessionId: validToken(state.sessionId) && state.sessionId.length <= 220 ? state.sessionId : undefined,
+        userId: typeof state.userId === 'string' ? state.userId : undefined,
+        accountUuid: typeof state.accountUuid === 'string' ? state.accountUuid : '',
+    };
+}
+
+function canRefresh(tokens) {
+    return Boolean(tokens?.refreshToken) && (!tokens.refreshTokenExpiresAt || tokens.refreshTokenExpiresAt > Date.now());
+}
+
 /**
  * @typedef {object} OAuthState
  * @property {boolean} hasTokens Whether OAuth tokens are configured
  * @property {boolean} isExpired Whether the access token is expired
+ * @property {boolean} [canRefresh] Whether a usable refresh grant is stored
  * @property {number} [expiresAt] Token expiry timestamp
  */
 
@@ -81,25 +126,10 @@ export class ClaudeOAuthManager {
 
         try {
             const content = fs.readFileSync(this.filePath, 'utf-8');
-            const data = JSON.parse(content);
-
-            if (!data.accessToken || !data.refreshToken) {
-                return null;
-            }
-
-            return {
-                accessToken: data.accessToken,
-                refreshToken: data.refreshToken,
-                expiresAt: data.expiresAt || 0,
-                scopes: data.scopes,
-                refreshTokenExpiresAt: data.refreshTokenExpiresAt,
-                sessionId: data.sessionId,
-                clientId: data.clientId,
-                userId: data.userId,
-                accountUuid: data.accountUuid,
-            };
-        } catch (error) {
-            console.warn(color.yellow('Failed to read Claude OAuth tokens:'), error.message);
+            return parseTokens(JSON.parse(content));
+        } catch {
+            // JSON parse errors can include the original credentials.
+            console.warn(color.yellow('Failed to read Claude OAuth tokens.'));
             return null;
         }
     }
@@ -109,27 +139,9 @@ export class ClaudeOAuthManager {
      * @param {OAuthTokens} tokens
      */
     writeTokens(tokens) {
-        // Merge with existing data to preserve userId/accountUuid across refreshes
-        let existing = {};
-        try {
-            if (fs.existsSync(this.filePath)) {
-                existing = JSON.parse(fs.readFileSync(this.filePath, 'utf-8'));
-            }
-        } catch { /* ignore */ }
-
-        const data = {
-            accessToken: tokens.accessToken,
-            refreshToken: tokens.refreshToken,
-            expiresAt: tokens.expiresAt,
-            scopes: tokens.scopes ?? existing.scopes,
-            refreshTokenExpiresAt: tokens.refreshTokenExpiresAt,
-            sessionId: tokens.sessionId || existing.sessionId,
-            clientId: tokens.clientId,
-            userId: tokens.userId || existing.userId,
-            accountUuid: tokens.accountUuid ?? existing.accountUuid,
-        };
-
-        writeFileAtomicSync(this.filePath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode: 0o600 });
+        // Refresh and profile updates pass the complete current state. A new import
+        // must never inherit the previous account's identity or grants.
+        writeFileAtomicSync(this.filePath, JSON.stringify(tokens, null, 2), { encoding: 'utf-8', mode: 0o600 });
     }
 
     /**
@@ -155,10 +167,11 @@ export class ClaudeOAuthManager {
 
     /**
      * Refreshes the OAuth token
-     * @param {string} refreshToken
+     * @param {string|undefined} refreshToken
      * @returns {Promise<OAuthTokens|null>}
      */
     async refreshToken(refreshToken) {
+        if (!refreshToken) return null;
         const revision = revisions.get(this.filePath) || 0;
         const pending = refreshes.get(this.filePath);
         if (pending?.revision === revision) return pending.promise;
@@ -176,17 +189,13 @@ export class ClaudeOAuthManager {
         const previous = this.readTokens();
         if (!previous) return null;
         if (previous.refreshToken !== refreshToken) return previous;
-        if (previous.refreshTokenExpiresAt && Date.now() >= previous.refreshTokenExpiresAt) return null;
+        if (!canRefresh(previous)) return null;
         const originalScopes = scopeList(previous.scopes);
-        // 2.1.281 adds plugins and preserves granted project scopes. Older grants can
-        // reject the expanded scope list; retry that specific error with the original grant.
+        // Preserve optional grants only when the original client already had them.
         const defaultClient = !previous.clientId || previous.clientId === OAUTH_CONFIG.CLIENT_ID;
         const scopes = defaultClient && (!originalScopes.length || originalScopes.includes('user:inference'))
-            ? [...scopeList(OAUTH_CONFIG.SCOPES), ...originalScopes.filter(scope => ['user:projects:read', 'user:projects:write'].includes(scope))]
+            ? [...scopeList(OAUTH_CONFIG.SCOPES), ...OAUTH_CONFIG.OPTIONAL_SCOPES.filter(scope => originalScopes.includes(scope))]
             : originalScopes;
-        const isCurrent = () => (revisions.get(this.filePath) || 0) === revision
-            && this.readTokens()?.refreshToken === refreshToken
-            && this.readTokens()?.accessToken === previous.accessToken;
         try {
             for (let attempt = 0; attempt < 2; attempt++) {
                 const requestedScopes = attempt ? originalScopes : scopes;
@@ -204,7 +213,8 @@ export class ClaudeOAuthManager {
                 });
                 const data = await response.json().catch(() => null);
                 if ((revisions.get(this.filePath) || 0) !== revision) return null;
-                if (!isCurrent()) return this.readTokens();
+                const current = this.readTokens();
+                if (!current || current.refreshToken !== refreshToken || current.accessToken !== previous.accessToken) return current;
                 if (!response.ok) {
                     const errorCode = typeof data?.error === 'string' ? data.error : data?.error?.type;
                     if (attempt === 0 && errorCode === 'invalid_scope' && originalScopes.length
@@ -213,21 +223,21 @@ export class ClaudeOAuthManager {
                     console.error(color.red(`Claude OAuth refresh failed (HTTP ${response.status}).`));
                     return null;
                 }
-                if (typeof data?.access_token !== 'string' || !data.access_token || /[\r\n]/.test(data.access_token)
-                    || !Number.isFinite(data.expires_in) || data.expires_in <= 0
-                    || (data.refresh_token !== undefined && (typeof data.refresh_token !== 'string' || !data.refresh_token))) {
+                const now = Date.now();
+                const expiresAt = expiryFromSeconds(now, data?.expires_in);
+                if (!validToken(data?.access_token) || !expiresAt
+                    || (data.refresh_token !== undefined && !validToken(data.refresh_token))) {
                     console.error(color.red('Claude OAuth returned invalid refresh credentials.'));
                     return null;
                 }
                 const tokens = {
-                    ...this.readTokens(),
+                    ...current,
                     accessToken: data.access_token,
                     refreshToken: data.refresh_token || refreshToken,
-                    expiresAt: Date.now() + data.expires_in * 1000,
-                    refreshTokenExpiresAt: Number.isFinite(data.refresh_token_expires_in)
-                        ? Date.now() + data.refresh_token_expires_in * 1000 : previous.refreshTokenExpiresAt,
-                    scopes: data.scope || requestedScopes.join(' '),
-                    accountUuid: data.account?.uuid || previous.accountUuid,
+                    expiresAt,
+                    refreshTokenExpiresAt: expiryFromSeconds(now, data.refresh_token_expires_in) || current.refreshTokenExpiresAt,
+                    scopes: scopeList(data.scope ?? requestedScopes).join(' '),
+                    accountUuid: data.account?.uuid || current.accountUuid,
                 };
                 this.writeTokens(tokens);
                 console.info(color.green('Claude OAuth token refreshed successfully'));
@@ -258,6 +268,12 @@ export class ClaudeOAuthManager {
             return null;
         }
 
+        // claude-c can save an access token without a refresh grant. Use it until
+        // its actual expiry, without sending a refresh or falling back to an API key.
+        if (!canRefresh(tokens)) {
+            return tokens.expiresAt && tokens.expiresAt <= Date.now() ? null : tokens.accessToken;
+        }
+
         if (this.needsRefresh(tokens.expiresAt)) {
             console.info(color.blue('Claude OAuth token expired or expiring soon, refreshing...'));
             const refreshed = await this.refreshToken(tokens.refreshToken);
@@ -284,7 +300,8 @@ export class ClaudeOAuthManager {
 
         return {
             hasTokens: true,
-            isExpired: this.needsRefresh(tokens.expiresAt),
+            isExpired: Boolean(tokens.expiresAt && tokens.expiresAt <= Date.now()),
+            canRefresh: canRefresh(tokens),
             expiresAt: tokens.expiresAt,
         };
     }
@@ -297,7 +314,7 @@ export class ClaudeOAuthManager {
      */
     async fetchProfile(accessToken) {
         const tokens = this.readTokens();
-        if (!tokens) return;
+        if (!tokens || tokens.accessToken !== accessToken) return;
         const revision = revisions.get(this.filePath) || 0;
 
         let changed = false;
@@ -325,13 +342,13 @@ export class ClaudeOAuthManager {
                 if (response.ok) {
                     /** @type {any} */
                     const data = await response.json();
-                    if (data?.account?.uuid) {
+                    if (typeof data?.account?.uuid === 'string' && data.account.uuid) {
                         tokens.accountUuid = data.account.uuid;
                         changed = true;
                     }
                 }
-            } catch (error) {
-                console.warn(color.yellow('Failed to fetch OAuth profile:'), error.message);
+            } catch {
+                console.warn(color.yellow('Failed to fetch OAuth profile.'));
             }
         }
 
@@ -366,7 +383,7 @@ export class ClaudeOAuthManager {
         const userId = tokens?.userId || '';
         const accountUuid = tokens?.accountUuid || '';
         const sessionId = this.getSessionId();
-        return JSON.stringify({ device_id: userId, account_uuid: accountUuid, session_id: sessionId });
+        return JSON.stringify({ device_id: userId, account_uuid: accountUuid, session_id: sessionId, cc_entrypoint: CLAUDE_CODE_ENTRYPOINT });
     }
 
     /**
@@ -385,29 +402,21 @@ export class ClaudeOAuthManager {
             const content = fs.readFileSync(claudeCPath, 'utf-8');
             const data = JSON.parse(content);
 
-            if (!data.oauth?.accessToken || !data.oauth?.refreshToken) {
-                console.warn(color.yellow('No OAuth tokens found in claude-c config'));
+            const tokens = parseTokens(data?.oauth, data);
+            if (!tokens || (!canRefresh(tokens) && tokens.expiresAt && tokens.expiresAt <= Date.now())) {
+                console.warn(color.yellow('No valid OAuth tokens found in claude-c config'));
                 return false;
             }
 
-            const tokens = {
-                accessToken: data.oauth.accessToken,
-                refreshToken: data.oauth.refreshToken,
-                expiresAt: data.oauth.expiresAt || 0,
-                scopes: data.oauth.scopes || OAUTH_CONFIG.SCOPES,
-                refreshTokenExpiresAt: data.oauth.refreshTokenExpiresAt,
-                clientId: data.oauth.clientId,
-                userId: data.userId,
-                accountUuid: data.accountUuid,
-            };
-
+            tokens.userId ||= crypto.randomBytes(32).toString('hex');
+            tokens.sessionId ||= uuidv4();
+            this.writeTokens(tokens);
             revisions.set(this.filePath, (revisions.get(this.filePath) || 0) + 1);
-            this.writeTokens({ ...tokens, accountUuid: tokens.accountUuid || '' });
             console.info(color.green('Claude OAuth tokens imported from claude-c'));
 
             return true;
-        } catch (error) {
-            console.error(color.red('Failed to import from claude-c:'), error.message);
+        } catch {
+            console.error(color.red('Failed to import from claude-c.'));
             return false;
         }
     }
@@ -433,14 +442,6 @@ export class ClaudeOAuthManager {
 }
 
 /**
- * Gets the OAuth beta header value
- * @returns {string}
- */
-export function getOAuthBetaHeader() {
-    return OAUTH_CONFIG.BETA_HEADER;
-}
-
-/**
  * Factory function for getting OAuth manager
  * @param {import('../users.js').UserDirectoryList} directories
  * @returns {ClaudeOAuthManager}
@@ -450,13 +451,16 @@ export function getOAuthManager(directories) {
 }
 
 export const router = express.Router();
+router.use((_request, response, next) => {
+    response.setHeader('Cache-Control', 'no-store');
+    next();
+});
 
 // Get OAuth state
 router.get('/state', (request, response) => {
     try {
         const manager = new ClaudeOAuthManager(request.user.directories);
-        const state = manager.getState();
-        return response.send(state);
+        return response.send({ ...manager.getState(), canImportServer: Boolean(request.user.profile?.admin) });
     } catch (error) {
         console.error('Error getting OAuth state:', error);
         return response.status(500).send({ error: error.message });
@@ -465,6 +469,9 @@ router.get('/state', (request, response) => {
 
 // Import tokens from claude-c
 router.post('/import', (request, response) => {
+    if (!request.user.profile?.admin) {
+        return response.status(403).send({ success: false, message: 'Only administrators can import the server’s Claude credentials.' });
+    }
     try {
         const manager = new ClaudeOAuthManager(request.user.directories);
         const success = manager.importFromClaudeC();
@@ -472,7 +479,7 @@ router.post('/import', (request, response) => {
         if (success) {
             return response.send({ success: true, message: 'OAuth tokens imported successfully' });
         } else {
-            return response.status(400).send({ success: false, message: 'Failed to import tokens. Make sure claude-c has valid OAuth tokens.' });
+            return response.status(400).send({ success: false, message: 'Could not import ~/.claude/claude-c.json. Sign in with claude-c --login on the server and try again.' });
         }
     } catch (error) {
         console.error('Error importing OAuth tokens:', error);
@@ -485,8 +492,8 @@ router.post('/set', (request, response) => {
     try {
         const { accessToken, refreshToken, expiresIn } = request.body;
 
-        if (!accessToken || !refreshToken) {
-            return response.status(400).send({ error: 'accessToken and refreshToken are required' });
+        if (!validToken(accessToken) || !validToken(refreshToken)) {
+            return response.status(400).send({ error: 'Valid accessToken and refreshToken are required' });
         }
 
         const manager = new ClaudeOAuthManager(request.user.directories);
@@ -517,8 +524,8 @@ router.post('/refresh', async (request, response) => {
         const manager = new ClaudeOAuthManager(request.user.directories);
         const tokens = manager.readTokens();
 
-        if (!tokens) {
-            return response.status(400).send({ error: 'No OAuth tokens configured' });
+        if (!tokens || !canRefresh(tokens)) {
+            return response.status(400).send({ success: false, message: 'No valid refresh token. Sign in with claude-c and import again.' });
         }
 
         const refreshed = await manager.refreshToken(tokens.refreshToken);
