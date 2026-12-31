@@ -393,6 +393,9 @@ async function sendClaudeRequest(request, response) {
                 'anthropic-beta': betaHeaders.join(','),
             }),
         };
+        if (requestBody.thinking?.block_binding) {
+            fetchHeaders['anthropic-beta'] += ',thinking-binding-controls-2026-08-01';
+        }
 
         const messagesUrl = new URL(apiUrl.replace(/\/$/, '') + '/messages');
         if (useOAuth) messagesUrl.searchParams.set('beta', 'true');

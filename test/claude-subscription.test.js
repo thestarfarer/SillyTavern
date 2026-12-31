@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 
+import { serializeClaudeContent } from '../public/scripts/claude-thinking.js';
 import { setConfigFilePath } from '../src/util.js';
 
 setConfigFilePath(fileURLToPath(new URL('../default/config.yaml', import.meta.url)));
@@ -104,6 +105,48 @@ test('a claude-c import supplies the session and retries a rejected request once
     assert.equal(retry.headers['x-client-request-id'], first.headers['x-client-request-id']);
     assert.equal(first.headers['x-stainless-retry-count'], '0');
     assert.equal(retry.headers['x-stainless-retry-count'], '1');
+});
+
+test('selected Opus 5.6 keeps adaptive thinking and uses automatic tool choice', async t => {
+    const { generate, requests } = await setup(t, [[200, reply]]);
+    await generate({
+        model: 'claude-opus-5-6', thinking: { type: 'disabled' },
+        temperature: 0.7, top_p: 0.9, top_k: 40, tool_choice: 'required',
+        tools: [{ type: 'function', function: { name: 'calc', parameters: { type: 'object', properties: {} } } }],
+    });
+    assert.equal(requests.length, 1);
+    const [{ headers, payload }] = requests;
+    const body = JSON.parse(payload);
+    assert.equal(body.model, 'claude-opus-5-6');
+    assert.equal(body.output_config.effort, 'medium');
+    assert.deepEqual(body.thinking, { type: 'adaptive', display: 'omitted' });
+    assert.equal(body.tools[0].name, 'calc');
+    assert.deepEqual(body.tool_choice, { type: 'auto' });
+    for (const field of ['temperature', 'top_p', 'top_k']) assert.ok(!(field in body), field);
+    const betas = headers['anthropic-beta'].split(',');
+    for (const beta of ['oauth-2025-04-20', 'per-turn-control-2026-07-01', 'mid-conversation-tool-changes-2026-07-01', 'effort-2025-11-24']) {
+        assert.ok(betas.includes(beta), beta);
+    }
+});
+
+test('Opus 5.6 preserves signed history and lets the service drop mismatched thinking after edits', async t => {
+    const { generate, requests } = await setup(t, [[200, reply], [200, reply]]);
+    const content = [{ type: 'thinking', thinking: '', signature: 'saved' }, { type: 'text', text: 'Previous reply' }];
+    const messages = [
+        { role: 'user', content: 'Edited prompt' },
+        { role: 'assistant', content: 'Previous reply', signature: serializeClaudeContent(content) },
+        { role: 'user', content: 'Continue' },
+    ];
+    await generate({ model: 'claude-opus-5-6', messages, reasoning_effort: 'xhigh' });
+    await generate({ model: 'claude-fable-5-2', messages });
+    const [opus, fable] = requests.map(request => JSON.parse(request.payload));
+    assert.deepEqual(opus.messages[1].content, content);
+    assert.equal(opus.output_config.effort, 'xhigh');
+    assert.equal(opus.thinking.block_binding.prefix_mismatch_behavior, 'drop_block');
+    assert.match(requests[0].headers['anthropic-beta'], /thinking-binding-controls-2026-08-01/);
+    assert.equal(fable.model, 'claude-fable-5-2');
+    assert.equal(fable.thinking.block_binding, undefined);
+    assert.doesNotMatch(requests[1].headers['anthropic-beta'], /thinking-binding-controls/);
 });
 
 test('Sonnet switches to adaptive thinking when effort changes across turns', async t => {

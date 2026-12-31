@@ -11,6 +11,7 @@ const alwaysOn = { ...turnOptions, alwaysOn: true, noForcedTools: true };
 
 // Match specific versions before families. Dated IDs keep their original suffix.
 const models = [
+    { id: 'claude-opus-5-6', effort: 'medium', boundThinking: true, ...alwaysOn },
     { id: 'claude-opus-5-5', alias: 'opus', effort: 'medium', ...alwaysOn },
     { id: 'claude-sonnet-5-5', alias: 'sonnet', effort: 'medium', ...turnOptions, limitedOff: true, betweenTools: true, noForcedTools: true },
     { id: 'claude-haiku-5-5', alias: 'haiku', effort: 'medium', ...turnOptions, limitedOff: true },
@@ -71,6 +72,12 @@ export function applyClaudeModelOptions(body, model, options, useOAuth) {
 
     const thinking = getThinking(body, model, options.include_reasoning);
     if (thinking) body.thinking = thinking;
+    // Editing chat history or changing lorebook entries can invalidate an earlier
+    // thinking block. Let Opus 5.6 discard only blocks whose prefix no longer matches.
+    if (model.boundThinking && body.messages.some(message => message.role === 'assistant'
+        && Array.isArray(message.content) && message.content.some(block => ['thinking', 'redacted_thinking'].includes(block.type)))) {
+        body.thinking.block_binding ??= { prefix_mismatch_behavior: 'drop_block' };
+    }
     const active = ['enabled', 'adaptive', 'between_tools'].includes(thinking?.type);
     if (active || model.noManual) {
         delete body.temperature;
